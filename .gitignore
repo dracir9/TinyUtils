@@ -1,0 +1,47 @@
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor settings
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+# STM32CubeIDE artifacts
+.project
+.cproject
+.settings/
+Debug/
+Release/
+
+# Generic build artifacts
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+cmake_install.cmake
+CTestTestfile.cmake
+Makefile
+
+# Compiled objects and binaries
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.dylib
+*.elf
+*.axf
+*.bin
+*.hex
+*.map
+*.lst
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+*~
