@@ -3,7 +3,7 @@
  * @author Ricard Bitriá Ribes (https://github.com/dracir9)
  * Created Date: 07-06-2025
  * -----
- * Last Modified: 24-03-2026
+ * Last Modified: 30-04-2026
  * Modified By: Ricard Bitriá Ribes
  * -----
  */
@@ -140,11 +140,29 @@ public:
         void **outValues,
         uint8_t argCount
     );
+    template<typename>
+    struct dependent_false : std::false_type {};
+
+    template<typename T>
+    struct is_supported_arg : std::bool_constant<
+        std::is_same_v<T, int32_t> ||
+        std::is_same_v<T, float> ||
+        std::is_same_v<T, bool> ||
+        std::is_same_v<T, char> ||
+        std::is_same_v<T, const char*>
+    > {};
 
     // Type wrapper callbacks - one instantiation per type only
     template<typename T>
     static bool parseValueWrapper(const char *str, char *&endptr, void *outValue) {
-        return parseToken(str, endptr, *static_cast<T*>(outValue));
+        using CleanT = std::remove_cv_t<std::remove_reference_t<T>>;
+
+        static_assert(
+            is_supported_arg<CleanT>::value,
+            "CommandRegisterer: unsupported argument type in command callback"
+        );
+
+        return parseToken(str, endptr, *static_cast<CleanT*>(outValue));
     }
 };
 
@@ -210,8 +228,8 @@ private:
 
 #define REGISTER_COMMAND_SET(cmd_name, callback)                        \
     namespace {                                                         \
-        static CommandRegisterer<                              \
-            decltype(callback)> CONCAT(_cmd_S_, __COUNTER__)(callback, cmd_name); \
+        static CommandRegisterer<decltype(callback)>                     \
+            CONCAT(_cmd_S_, __COUNTER__)(callback, cmd_name); \
     }
 
 #define REGISTER_COMMAND_GET(cmd_name, callback)                                            \
