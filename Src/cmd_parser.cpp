@@ -3,12 +3,15 @@
  * @author Ricard Bitriá Ribes (https://github.com/dracir9)
  * Created Date: 07-06-2025
  * -----
- * Last Modified: 24-03-2026
+ * Last Modified: 22-12-2026
  * Modified By: Ricard Bitriá Ribes
  * -----
  */
 
 #include "cmd_parser.h"
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <cstdlib>
 
 namespace {
@@ -31,13 +34,46 @@ inline bool asciiEqualsIgnoreCaseN(const char *s, const char *lit, size_t n)
 CommandRegistry& parser = CommandRegistry::getInstance();
 
 Command::Command(const char *cmdName, CommandCallbackNArgs_t cmdHandler, CommandType type)
-    : name(cmdName), handler(cmdHandler), next(nullptr)
+    : name(cmdName), handler(cmdHandler), resultHandler(nullptr), next(nullptr)
 {
     // Register the command in the command registry
     CommandRegistry::getInstance().registerCommand(this, type);
 }
 
+Command::Command(const char *cmdName, CommandCallbackNArgsResult_t cmdHandler, CommandType type)
+    : name(cmdName), handler(nullptr), resultHandler(cmdHandler), next(nullptr)
+{
+    // Register the command in the command registry
+    CommandRegistry::getInstance().registerCommand(this, type);
+}
+
+CommandResult Command::run() const
+{
+    if (resultHandler != nullptr)
+        return resultHandler();
+
+    if (handler != nullptr)
+        handler();
+    return CommandResult::ok();
+}
+
 CommandStatus CommandRegistry::executeCommand(char *line)
+{
+    CommandResult result = execute(line);
+
+    // Encode the argument index in the status, as the legacy interface did
+    switch (result.status)
+    {
+    case COMMAND_MISSING_ARGUMENT:
+        return static_cast<CommandStatus>(COMMAND_MISSING_ARGUMENT + (result.arg > 0 ? result.arg - 1 : 0));
+    case COMMAND_PARSE_ERROR:
+        return static_cast<CommandStatus>(COMMAND_PARSE_ERROR - (result.arg > 0 ? result.arg - 1 : 0));
+    default:
+        return result.status;
+    }
+}
+
+CommandResult CommandRegistry::execute(char *line)
 {
     char *endMark = line;
 
@@ -50,7 +86,7 @@ CommandStatus CommandRegistry::executeCommand(char *line)
 
     // Check for empty command
     if (nameLen == 0)
-        return COMMAND_EMPTY; // Empty command
+        return CommandResult::fromStatus(COMMAND_EMPTY); // Empty command
 
     // Check command type
     if (*endMark == '?')
@@ -81,7 +117,7 @@ CommandStatus CommandRegistry::executeCommand(char *line)
     }
     else
     {
-        return COMMAND_UNKNOWN; // Invalid command type
+        return CommandResult::fromStatus(COMMAND_UNKNOWN); // Invalid command type
     }
 
     line[nameLen] = '\0'; // Null-terminate the command name
@@ -95,7 +131,7 @@ CommandStatus CommandRegistry::executeCommand(char *line)
             if (strcmp(current->name, line) == 0)
             {
                 // Found the command, run it with the remaining arguments
-                return static_cast<CommandStatus>(current->handler(current->callback, endMark));
+                return current->handler(current->callback, endMark);
             }
             current = current->next;
         }
@@ -108,8 +144,7 @@ CommandStatus CommandRegistry::executeCommand(char *line)
             if (strcmp(current->name, line) == 0)
             {
                 // Found the command, run it with no arguments
-                current->handler();
-                return COMMAND_OK; // Command executed successfully
+                return current->run();
             }
             current = current->next;
         }
@@ -122,8 +157,7 @@ CommandStatus CommandRegistry::executeCommand(char *line)
             if (strcmp(current->name, line) == 0)
             {
                 // Found the command, run it with no arguments
-                current->handler();
-                return COMMAND_OK; // Command executed successfully
+                return current->run();
             }
             current = current->next;
         }
@@ -136,15 +170,14 @@ CommandStatus CommandRegistry::executeCommand(char *line)
             if (strcmp(current->name, line) == 0)
             {
                 // Found the command, run it with no arguments
-                current->handler();
-                return COMMAND_OK; // Command executed successfully
+                return current->run();
             }
             current = current->next;
         }
     }
 
     // Unknown command
-    return COMMAND_UNKNOWN;
+    return CommandResult::fromStatus(COMMAND_UNKNOWN);
 }
 
 void CommandRegistry::help(int (*printFunc)(const char *, ...))
@@ -188,17 +221,26 @@ void CommandRegistry::help(int (*printFunc)(const char *, ...))
 
 bool CommandParser::parseToken(const char *s, char *&endptr, int32_t &out)
 {
-    out = strtol(s, &endptr, 10);
+    errno = 0;
+    long value = strtol(s, &endptr, 10);
     if (endptr == s)
         return false;
+    // Reject values that do not fit in an int32_t
+    if (errno == ERANGE || value > INT32_MAX || value < INT32_MIN)
+        return false;
+    out = static_cast<int32_t>(value);
     return true;
 }
 
 #if COMMAND_PARSER_ENABLE_FLOAT_PARSING
 bool CommandParser::parseToken(const char *s, char *&endptr, float &out)
 {
+    errno = 0;
     out = strtof(s, &endptr);
     if (endptr == s)
+        return false;
+    // Reject overflows (underflows are accepted, the result is the closest representable value)
+    if (errno == ERANGE && std::isinf(out))
         return false;
     return true;
 }
@@ -242,10 +284,10 @@ bool CommandParser::parseToken(const char *s, char *&endptr, bool &out)
 
 bool CommandParser::parseToken(const char *s, char *&endptr, char &out)
 {
+    if (*s == '\0' || *s == ',')
+        return false; // Expecting a single character
     out = s[0];
     endptr = const_cast<char*>(s + 1); // Move past the character
-    if (*endptr != '\0' && *endptr != ',')
-        return false; // Expecting a single character
     return true;
 }
 
@@ -257,32 +299,51 @@ bool CommandParser::parseToken(const char *s, char *&endptr, const char *&out)
     return true;
 }
 
-int8_t CommandParser::parseArgumentsGeneric(
+CommandResult CommandParser::parseArgumentsGeneric(
         char *args,
         const ParseCallback *callbacks,
         void **outValues,
         uint8_t argCount
     )
 {
-    char *next = args;
-    
+    char *cursor = (args != nullptr) ? args : const_cast<char*>("");
+
     for (uint8_t i = 0; i < argCount; ++i) {
-        if (args == nullptr || *args == '\0')
-            return COMMAND_MISSING_ARGUMENT + i;
+        const uint8_t argNum = i + 1;
 
-        bool result = callbacks[i](args, next, outValues[i]);
-        if (!result)
-            return COMMAND_PARSE_ERROR - i;
+        // A missing argument is an empty remainder: "CMD=1" or "CMD=1," for a two argument command
+        if (*cursor == '\0')
+            return CommandResult::fromStatus(COMMAND_MISSING_ARGUMENT, argNum);
 
-        // Skip to next argument
-        while (*next != ',' && *next != '\0') next++;
-        if (*next == ',') *next = '\0', next++;
-        args = next;
+        // Isolate the token so that its parser cannot read into the next argument
+        char *tokenEnd = cursor;
+        while (*tokenEnd != ',' && *tokenEnd != '\0') tokenEnd++;
+        const bool hasMore = (*tokenEnd == ',');
+        *tokenEnd = '\0';
+
+        // Ignore trailing whitespace (e.g. "1 ,2" or a trailing "\r")
+        char *trim = tokenEnd;
+        while (trim > cursor && (trim[-1] == ' ' || trim[-1] == '\t' || trim[-1] == '\r' || trim[-1] == '\n'))
+            *--trim = '\0';
+
+        // The token must be valid and fully consumed: "12abc" or "1.5" for an integer are errors
+        char *parsedEnd = cursor;
+        if (!callbacks[i](cursor, parsedEnd, outValues[i]) || *parsedEnd != '\0')
+            return CommandResult::fromStatus(COMMAND_PARSE_ERROR, argNum);
+
+        if (!hasMore) {
+            cursor = tokenEnd;
+        } else if (i == argCount - 1) {
+            // A comma after the last expected argument means there are extra arguments
+            return CommandResult::fromStatus(COMMAND_OVERLOAD, argCount + 1);
+        } else {
+            cursor = tokenEnd + 1;
+        }
     }
 
     // Check for extra arguments
-    if (*next != '\0')
-        return COMMAND_OVERLOAD;
-    
-    return COMMAND_OK;
+    if (*cursor != '\0')
+        return CommandResult::fromStatus(COMMAND_OVERLOAD, argCount + 1);
+
+    return CommandResult::ok();
 }

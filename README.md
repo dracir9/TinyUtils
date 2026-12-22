@@ -57,8 +57,44 @@ At runtime, parse incoming command lines with:
 
 ```cpp
 char line[] = "speed=1500";
-CommandStatus status = parser.executeCommand(line);
+CommandResult result = parser.execute(line);
 ```
+
+`CommandResult` contains:
+
+- `status`: `COMMAND_OK` on success. Parser errors are `COMMAND_EMPTY`, `COMMAND_UNKNOWN`,
+  `COMMAND_OVERLOAD`, `COMMAND_MISSING_ARGUMENT` and `COMMAND_PARSE_ERROR`. Errors reported by a
+  callback are `COMMAND_ERROR`.
+- `arg`: 1-based index of the argument that caused the error (0 if not applicable). For
+  `COMMAND_OVERLOAD` it is the index of the first unexpected argument.
+- `code`: application-defined error code reported by the callback (only with `COMMAND_ERROR`).
+
+The legacy `CommandStatus executeCommand(char *line)` is still available. It encodes the argument index
+in the returned value (`COMMAND_MISSING_ARGUMENT + (arg - 1)` and `COMMAND_PARSE_ERROR - (arg - 1)`).
+
+### Reporting errors from callbacks
+
+Callbacks may return `void` (always successful) or `CommandResult` to report an error:
+
+```cpp
+enum AppError : uint8_t { ERR_OUT_OF_RANGE = 10 };
+
+static CommandResult SetSpeed(int32_t rpm)
+{
+    if (rpm < 0 || rpm > 3000)
+        return CommandResult::error(ERR_OUT_OF_RANGE, 1); // code, argument index
+    // Apply speed
+    return CommandResult::ok();
+}
+```
+
+### Argument parsing rules
+
+- Arguments are separated by commas. Trailing whitespace in an argument is ignored.
+- Each argument must be fully consumed by its parser: `12abc` or `1.5` for an `int32_t` argument are
+  parse errors, as are out of range integers and overflowing floats.
+- `bool` arguments accept `0`, `1`, `true` and `false` (case insensitive).
+- A comma after the last expected argument is reported as `COMMAND_OVERLOAD`.
 
 Supported command forms are:
 

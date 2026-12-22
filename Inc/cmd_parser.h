@@ -3,7 +3,7 @@
  * @author Ricard Bitriá Ribes (https://github.com/dracir9)
  * Created Date: 07-06-2025
  * -----
- * Last Modified: 30-04-2026
+ * Last Modified: 22-12-2026
  * Modified By: Ricard Bitriá Ribes
  * -----
  */
@@ -32,7 +32,7 @@ enum CommandType : uint8_t {
 
 enum CommandStatus : int8_t {
     COMMAND_OK                  = 0,    // Command executed successfully
-    COMMAND_ERROR               = -1,   // Command unknown error
+    COMMAND_ERROR               = -1,   // The command callback reported an error (see CommandResult::code)
     COMMAND_EMPTY               = -2,   // Empty command
     COMMAND_UNKNOWN             = -3,   // Unknown command
     COMMAND_OVERLOAD            = -4,   // Too many arguments
@@ -40,12 +40,44 @@ enum CommandStatus : int8_t {
     COMMAND_MISSING_ARGUMENT    = 1,    // Missing argument
 };
 
+/**
+ * @brief Result of executing a command.
+ *
+ * @details Returned by CommandRegistry::execute(). Command callbacks may also return it to report an
+ *          error; callbacks returning void are always considered successful.
+ *            - status: COMMAND_OK on success, otherwise the reason of the failure. Parser errors use
+ *                      COMMAND_EMPTY, COMMAND_UNKNOWN, COMMAND_OVERLOAD, COMMAND_MISSING_ARGUMENT and
+ *                      COMMAND_PARSE_ERROR. Errors reported by a callback use COMMAND_ERROR.
+ *            - arg:    1-based index of the argument that caused the error, 0 if not applicable.
+ *                      For COMMAND_OVERLOAD it is the index of the first unexpected argument.
+ *            - code:   Application-defined error code, only meaningful when status is COMMAND_ERROR.
+ */
+struct CommandResult {
+    CommandStatus status = COMMAND_OK;
+    uint8_t arg = 0;
+    uint8_t code = 0;
+
+    constexpr bool isOk() const { return status == COMMAND_OK; }
+
+    static constexpr CommandResult ok() { return CommandResult{}; }
+    static constexpr CommandResult error(uint8_t errorCode, uint8_t argIndex = 0)
+    {
+        return CommandResult{COMMAND_ERROR, argIndex, errorCode};
+    }
+    static constexpr CommandResult fromStatus(CommandStatus parserStatus, uint8_t argIndex = 0)
+    {
+        return CommandResult{parserStatus, argIndex, 0};
+    }
+};
+
 // Erased function pointer for SET callbacks (signature recovered in CommandRegisterer)
 using CommandCallbackErased_t = void(*)();
 
 // Wrapper function type for SET command handlers
-using CommandCallbackArgs_t = int8_t(*)(CommandCallbackErased_t, char*);
+using CommandCallbackArgs_t = CommandResult(*)(CommandCallbackErased_t, char*);
+// Callback types for commands without arguments (GET, EXECUTE and HELP)
 using CommandCallbackNArgs_t = void(*)();
+using CommandCallbackNArgsResult_t = CommandResult(*)();
 
 // Structure to represent a command entry in the registry
 struct SetCommand {
@@ -60,11 +92,16 @@ struct SetCommand {
 };
 
 struct Command {
-    const char* name;               // Command name
-    CommandCallbackNArgs_t handler; // Pointer to the callback function that takes no arguments
-    Command* next;                  // Pointer to the next command in the registry linked list
+    const char* name;                           // Command name
+    CommandCallbackNArgs_t handler;             // Callback returning void (nullptr if resultHandler is used)
+    CommandCallbackNArgsResult_t resultHandler; // Callback returning a CommandResult (nullptr if handler is used)
+    Command* next;                              // Pointer to the next command in the registry linked list
 
     Command(const char *cmdName, CommandCallbackNArgs_t cmdHandler, CommandType type);
+    Command(const char *cmdName, CommandCallbackNArgsResult_t cmdHandler, CommandType type);
+
+    // Run the callback and return its result (always COMMAND_OK for void callbacks)
+    CommandResult run() const;
 };
 
 class CommandRegistry {
@@ -104,6 +141,22 @@ public:
         }
     }
 
+    /**
+     * @brief Parse and execute a command line.
+     *
+     * @param line  Null-terminated command line. It is modified during parsing.
+     * @return Result of the command, including the index of the failing argument and the error code
+     *         reported by the callback (see CommandResult).
+     */
+    CommandResult execute(char* line);
+
+    /**
+     * @brief Parse and execute a command line (legacy interface).
+     *
+     * @details Kept for backward compatibility. The argument index is encoded in the returned value:
+     *          COMMAND_MISSING_ARGUMENT + (arg - 1) and COMMAND_PARSE_ERROR - (arg - 1).
+     *          Errors reported by callbacks are returned as COMMAND_ERROR. Prefer execute().
+     */
     CommandStatus executeCommand(char* line);
 
     void help(int (*printFunc)(const char *, ...));
@@ -133,8 +186,8 @@ public:
     static bool parseToken(const char *s, char *&endptr, char &out);
     static bool parseToken(const char *s, char *&endptr, const char *&out);
 
-    // New non-template parsing engine
-    static int8_t parseArgumentsGeneric(
+    // Non-template parsing engine. Every argument must be fully consumed by its parser.
+    static CommandResult parseArgumentsGeneric(
         char *args,
         const ParseCallback *callbacks,
         void **outValues,
@@ -166,12 +219,18 @@ public:
     }
 };
 
-template<typename... Args>
+template<typename Fn>
 struct CommandRegisterer;
 
-template<typename... Args>
-struct CommandRegisterer<void(*)(Args...)> {
-    using CallbackFn = void(*)(Args...);
+// SET command callbacks may return void (always successful) or CommandResult (to report errors)
+template<typename R, typename... Args>
+struct CommandRegisterer<R(*)(Args...)> {
+    using CallbackFn = R(*)(Args...);
+
+    static_assert(
+        std::is_void_v<R> || std::is_same_v<R, CommandResult>,
+        "CommandRegisterer: command callbacks must return void or CommandResult"
+    );
 
     CommandRegisterer(CallbackFn callback, const char *commandName) {
         _cmd.name = commandName;
@@ -181,23 +240,34 @@ struct CommandRegisterer<void(*)(Args...)> {
         CommandRegistry::getInstance().registerCommand(&_cmd);
     }
 
-    __attribute__((optimize("O3"))) static int8_t invoke(CommandCallbackErased_t callback, char* args) {
+    __attribute__((optimize("O3"))) static CommandResult invoke(CommandCallbackErased_t callback, char* args) {
         CallbackFn typedCallback = reinterpret_cast<CallbackFn>(callback);
         if constexpr (sizeof...(Args) == 0) {
             if (args != nullptr && *args != '\0') {
-                return COMMAND_OVERLOAD;
+                return CommandResult::fromStatus(COMMAND_OVERLOAD, 1);
             }
-            typedCallback();
-            return COMMAND_OK;
+            return call(typedCallback, std::tuple<>{});
+        } else {
+            return invokeImpl(typedCallback, args, std::index_sequence_for<Args...>{});
         }
-        return invokeImpl(typedCallback, args, std::index_sequence_for<Args...>{});
     }
-    
+
 private:
     SetCommand _cmd;
 
+    // Invoke the user callback with the parsed arguments and normalize its result
+    template <typename Tuple>
+    static CommandResult call(CallbackFn callback, Tuple &&tup) {
+        if constexpr (std::is_void_v<R>) {
+            std::apply(callback, std::forward<Tuple>(tup));
+            return CommandResult::ok();
+        } else {
+            return std::apply(callback, std::forward<Tuple>(tup));
+        }
+    }
+
     template <size_t... I>
-    __attribute__((optimize("O3"))) static int8_t invokeImpl(CallbackFn callback, char* args, std::index_sequence<I...>) {
+    __attribute__((optimize("O3"))) static CommandResult invokeImpl(CallbackFn callback, char* args, std::index_sequence<I...>) {
         using TupleType = std::tuple<std::remove_cv_t<std::remove_reference_t<Args>>...>;
         TupleType tup;
 
@@ -206,20 +276,19 @@ private:
             CommandParser::parseValueWrapper<std::remove_cv_t<std::remove_reference_t<Args>>>...
         };
 
-        int8_t result = CommandParser::parseArgumentsGeneric(
+        CommandResult result = CommandParser::parseArgumentsGeneric(
             args,
             callbacks,
             outValues,
             sizeof...(Args)
         );
 
-        if (result != COMMAND_OK) {
+        if (!result.isOk()) {
             return result; // Error in parsing arguments
         }
 
         // Call the function with the unpacked tuple arguments
-        std::apply(callback, tup);
-        return COMMAND_OK;
+        return call(callback, tup);
     }
 };
 
